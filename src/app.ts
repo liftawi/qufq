@@ -4297,7 +4297,8 @@ function buildLessonStreamTarget(tier: VideoQualityTier, startSec: number): { ur
     const useDirectCdn =
       playerState.qualityMode === 'auto' ||
       tier === '1080p' ||
-      playerState.liveFallbackTriggered;
+      playerState.liveFallbackTriggered ||
+      !ticket.liveUrlBase;
     if (useDirectCdn) {
       if (playerState.liveFallbackTriggered) {
         return { url: ticket.signedUrl || ticket.streamUrl || ticket.fallbackStreamUrl, isLive: false };

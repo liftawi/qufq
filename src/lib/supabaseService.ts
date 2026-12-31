@@ -182,16 +182,56 @@ export interface AuditLogRecord {
 
 let cachedConfig: SupabaseRuntimeConfig | null = null;
 let supabaseInstance: SupabaseClient | null = null;
+let directEdgeMode = false;
+
+function buildDirectEdgeConfig(): SupabaseRuntimeConfig | null {
+  const rawUrl = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
+  const anonKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  if (!rawUrl || !anonKey) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return null;
+    const origin = parsed.origin;
+    return {
+      configured: true,
+      publicConfigured: true,
+      backendReady: true,
+      schemaReady: true,
+      part1Ok: true,
+      part2Ok: true,
+      part3Ok: true,
+      backendMode: 'edge-function',
+      edgeBackendReady: true,
+      edgeFunctionUrl: `${origin}/functions/v1/admin-api`,
+      url: origin,
+      anonKey,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export async function loadRuntimeConfig(force = false): Promise<SupabaseRuntimeConfig> {
   if (cachedConfig && !force) return cachedConfig;
-  const res = await fetch('/api/config', { cache: 'no-store' });
-  if (!res.ok) {
-    throw new Error('تعذر الاتصال بخادم المنصة.');
+  try {
+    const res = await fetch('/api/config', { cache: 'no-store' });
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (res.ok && contentType.includes('application/json')) {
+      const cfg = (await res.json()) as SupabaseRuntimeConfig;
+      directEdgeMode = false;
+      cachedConfig = cfg;
+      return cfg;
+    }
+  } catch {
+    // Fall through to direct Supabase Edge Function config for static hosting (e.g. GitHub Pages)
   }
-  const cfg = (await res.json()) as SupabaseRuntimeConfig;
-  cachedConfig = cfg;
-  return cfg;
+  const directCfg = buildDirectEdgeConfig();
+  if (directCfg) {
+    directEdgeMode = true;
+    cachedConfig = directCfg;
+    return directCfg;
+  }
+  throw new Error('تعذر الاتصال بخادم المنصة.');
 }
 
 export async function getSupabase(): Promise<SupabaseClient | null> {
@@ -221,12 +261,18 @@ async function getAccessToken(): Promise<string> {
 
 async function apiRequest<T = unknown>(url: string, options: RequestInit = {}): Promise<T> {
   const token = await getAccessToken();
+  const cfg = await loadRuntimeConfig();
   const headers = new Headers(options.headers || {});
   headers.set('Authorization', `Bearer ${token}`);
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const res = await fetch(url, { ...options, headers });
+  let targetUrl = url;
+  if (directEdgeMode && /^\/api(?=\/|$)/.test(url) && cfg.edgeFunctionUrl) {
+    targetUrl = `${cfg.edgeFunctionUrl}${url.slice(4)}`;
+    headers.set('apikey', cfg.anonKey);
+  }
+  const res = await fetch(targetUrl, { ...options, headers });
   const text = await res.text();
   let json: Record<string, unknown> = {};
   if (text) {
@@ -436,6 +482,21 @@ export async function issueVideoPlaybackTicket(
   courseId?: string,
   lessonId?: string,
 ): Promise<VideoPlaybackTicket> {
+  await loadRuntimeConfig();
+  if (directEdgeMode) {
+    const { signedUrl } = await apiRequest<{ signedUrl: string }>('/api/storage/signed-read', {
+      method: 'POST',
+      body: JSON.stringify({ bucket, path: storagePath, courseId, lessonId }),
+    });
+    return {
+      ticket: 'direct',
+      streamUrl: signedUrl,
+      liveUrlBase: '',
+      fallbackStreamUrl: signedUrl,
+      qualities: ['1080p', '720p', '480p', '360p'],
+      signedUrl,
+    };
+  }
   return apiRequest<VideoPlaybackTicket>('/api/video/ticket', {
     method: 'POST',
     body: JSON.stringify({ bucket, path: storagePath, courseId, lessonId }),
